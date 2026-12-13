@@ -1,0 +1,632 @@
+#!/usr/bin/python3 -B
+# MagicRemotePad - Copyright (c) 2026 Forbesii Du (MagicRemotePad contributors)
+# Licensed under GNU GPLv3 with an Additional Permission under Section 7 for open-appleremote and its forks (see LICENSE and NOTICE).
+"""Native KDE Wayland Apple TV-style On-Screen Keyboard for appleremote-touchpad."""
+import os
+import signal
+import socket
+import sys
+import time
+
+os.environ.setdefault("QT_QPA_PLATFORM", "wayland")
+
+from PySide6.QtCore import QFileSystemWatcher, QObject, Property, QSocketNotifier, QTimer, Signal, Slot
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtNetwork import QLocalSocket
+from PySide6.QtQml import QQmlApplicationEngine
+
+KEY_ESC, KEY_BACKSPACE, KEY_TAB, KEY_ENTER, KEY_SPACE = 1, 14, 15, 28, 57
+KEY_LEFTSHIFT = 42
+KEY_UP, KEY_LEFT, KEY_RIGHT, KEY_DOWN = 103, 105, 106, 108
+
+# US QWERTY char -> (keycode, shift)
+CHAR_MAP = {
+    "1": (2, 0), "!": (2, 1), "2": (3, 0), "@": (3, 1), "3": (4, 0), "#": (4, 1),
+    "4": (5, 0), "$": (5, 1), "5": (6, 0), "%": (6, 1), "6": (7, 0), "^": (7, 1),
+    "7": (8, 0), "&": (8, 1), "8": (9, 0), "*": (9, 1), "9": (10, 0), "(": (10, 1),
+    "0": (11, 0), ")": (11, 1), "-": (12, 0), "_": (12, 1), "=": (13, 0), "+": (13, 1),
+    "q": (16, 0), "w": (17, 0), "e": (18, 0), "r": (19, 0), "t": (20, 0),
+    "y": (21, 0), "u": (22, 0), "i": (23, 0), "o": (24, 0), "p": (25, 0),
+    "[": (26, 0), "{": (26, 1), "]": (27, 0), "}": (27, 1),
+    "a": (30, 0), "s": (31, 0), "d": (32, 0), "f": (33, 0), "g": (34, 0),
+    "h": (35, 0), "j": (36, 0), "k": (37, 0), "l": (38, 0),
+    ";": (39, 0), ":": (39, 1), "'": (40, 0), '"': (40, 1), "`": (41, 0), "~": (41, 1),
+    "\\": (43, 0), "|": (43, 1),
+    "z": (44, 0), "x": (45, 0), "c": (46, 0), "v": (47, 0), "b": (48, 0),
+    "n": (49, 0), "m": (50, 0),
+    ",": (51, 0), "<": (51, 1), ".": (52, 0), ">": (52, 1), "/": (53, 0), "?": (53, 1),
+}
+
+SPECIAL_KEYS = {
+    "bksp": KEY_BACKSPACE,
+    "space": KEY_SPACE,
+    "enter": KEY_ENTER,
+    "tab": KEY_TAB,
+    "esc": KEY_ESC,
+    "left": KEY_LEFT,
+    "down": KEY_DOWN,
+    "up": KEY_UP,
+    "right": KEY_RIGHT,
+}
+
+
+def _row(items, offset=0.0):
+    out = []
+    x = offset
+    for item in items:
+        if isinstance(item, str):
+            label, action, w, kind = item, "char:" + item, 1.0, "char"
+        else:
+            label, action, w, kind = item
+        out.append({"label": label, "action": action, "x": x, "w": w, "cx": x + w * 0.5, "kind": kind})
+        x += w
+    return out
+
+
+def _key_dist(k, aim_x):
+    """Distance from aim_x to key span [x, x+w] (0 if inside), with center distance as tie-breaker."""
+    if aim_x < k["x"]:
+        span_d = k["x"] - aim_x
+    elif aim_x > k["x"] + k["w"]:
+        span_d = aim_x - (k["x"] + k["w"])
+    else:
+        span_d = 0.0
+    return (round(span_d, 6), abs(k["cx"] - aim_x))
+
+
+LAYERS = [
+    # Layer 0: Letters (QWERTY)
+    [
+        _row(list("qwertyuiop")),
+        _row(list("asdfghjkl"), offset=0.5),
+        _row([("⇧", "shift", 1.5, "mod")] + list("zxcvbnm") + [("⌫", "special:bksp", 1.5, "act")]),
+        _row([("123", "layer:1", 1.5, "mod"), ",", ("Space", "special:space", 3.5, "space"),
+              ".", ("↵", "special:enter", 1.5, "act"), ("Done", "close", 1.5, "done")]),
+    ],
+    # Layer 1: Numbers & common punctuation
+    [
+        _row(list("1234567890")),
+        _row(list('-/:;()$&@"')),
+        _row([("#+=", "layer:2", 1.5, "mod")] + list(".,?!'_=") + [("⌫", "special:bksp", 1.5, "act")]),
+        _row([("ABC", "layer:0", 1.5, "mod"), ("Tab", "special:tab", 1.0, "act"),
+              ("Space", "special:space", 3.5, "space"), ("Esc", "special:esc", 1.0, "act"),
+              ("↵", "special:enter", 1.5, "act"), ("Done", "close", 1.5, "done")]),
+    ],
+    # Layer 2: Symbols & arrows
+    [
+        _row(list("[]{}#%^*+=")),
+        _row(list("\\|~<>`") + [("←", "special:left", 1.0, "act"), ("↓", "special:down", 1.0, "act"),
+                                ("↑", "special:up", 1.0, "act"), ("→", "special:right", 1.0, "act")]),
+        _row([("123", "layer:1", 1.5, "mod")] + list(".,?!'/:") + [("⌫", "special:bksp", 1.5, "act")]),
+        _row([("ABC", "layer:0", 1.5, "mod"), ("Tab", "special:tab", 1.0, "act"),
+              ("Space", "special:space", 3.5, "space"), ("Esc", "special:esc", 1.0, "act"),
+              ("↵", "special:enter", 1.5, "act"), ("Done", "close", 1.5, "done")]),
+    ],
+]
+
+
+class OskBridge(QObject):
+    shownChanged = Signal()
+    modelChanged = Signal()
+    focusChanged = Signal()
+    tiltChanged = Signal()
+    pulseChanged = Signal()
+
+    def __init__(self, sock_path):
+        super().__init__()
+        self._sock_path = sock_path
+        self._shown = False
+        self._layer = 0
+        self._shift = 0  # 0=lower, 1=shift (single-shot), 2=caps lock
+        self._row = 1
+        self._col = 4  # center ('g')
+        self._tilt_x = 0.0
+        self._tilt_y = 0.0
+        self._pressed = False
+        self._flash_action = ""
+        self._hovered = False
+        self._last_inside_click = 0.0
+        self._rx = b""
+
+        self._press_timer = QTimer(self)
+        self._press_timer.setSingleShot(True)
+        self._press_timer.timeout.connect(self._clear_press)
+
+        self._flash_timer = QTimer(self)
+        self._flash_timer.setSingleShot(True)
+        self._flash_timer.timeout.connect(self._clear_flash)
+
+        self._ext_timer = QTimer(self)
+        self._ext_timer.setSingleShot(True)
+        self._ext_timer.timeout.connect(self._check_ext_dismiss)
+
+        self._sock = QLocalSocket(self)
+        self._sock.readyRead.connect(self._on_ready_read)
+        self._sock.connected.connect(self._on_connected)
+        self._sock.disconnected.connect(self._on_disconnected)
+        self._sock.errorOccurred.connect(self._on_error)
+
+        self._retry = QTimer(self)
+        self._retry.setInterval(1500)
+        self._retry.timeout.connect(self._try_connect)
+
+        self._watcher = QFileSystemWatcher(self)
+        sock_dir = os.path.dirname(sock_path)
+        if os.path.isdir(sock_dir):
+            self._watcher.addPath(sock_dir)
+        self._watcher.directoryChanged.connect(lambda _: self._try_connect())
+
+        self._try_connect()
+
+    @Property(bool, notify=shownChanged)
+    def shown(self):
+        return self._shown
+
+    @Property(int, notify=focusChanged)
+    def focusRow(self):
+        return self._row
+
+    @Property(int, notify=focusChanged)
+    def focusCol(self):
+        return self._col
+
+    @Property(int, notify=modelChanged)
+    def shiftState(self):
+        return self._shift
+
+    @Property(float, notify=tiltChanged)
+    def tiltX(self):
+        return self._tilt_x
+
+    @Property(float, notify=tiltChanged)
+    def tiltY(self):
+        return self._tilt_y
+
+    @Property(bool, notify=pulseChanged)
+    def pressed(self):
+        return self._pressed
+
+    @Property(str, notify=pulseChanged)
+    def flashAction(self):
+        return self._flash_action
+
+    @Property("QVariantList", notify=modelChanged)
+    def keysModel(self):
+        out = []
+        upper = self._layer == 0 and self._shift > 0
+        for r_idx, row in enumerate(LAYERS[self._layer]):
+            for c_idx, k in enumerate(row):
+                label = k["label"]
+                if k["action"] == "shift":
+                    label = "⇪" if self._shift == 2 else "⇧"
+                elif upper and k["kind"] == "char" and label.isalpha():
+                    label = label.upper()
+                out.append({
+                    "row": r_idx,
+                    "col": c_idx,
+                    "x": k["x"],
+                    "w": k["w"],
+                    "label": label,
+                    "action": k["action"],
+                    "kind": k["kind"],
+                    "active": (k["action"] == "shift" and self._shift > 0),
+                })
+        return out
+
+    @Slot(bool)
+    def setHovered(self, hovered):
+        self._hovered = bool(hovered)
+
+    @Slot()
+    def mouseClickDeck(self):
+        self._last_inside_click = time.monotonic()
+
+    @Slot(int, int)
+    def mouseClickKey(self, row, col):
+        self._last_inside_click = time.monotonic()
+        if not self._shown:
+            return
+        rows = LAYERS[self._layer]
+        if 0 <= row < len(rows) and 0 <= col < len(rows[row]):
+            self._row, self._col = row, col
+            self.focusChanged.emit()
+            self._activate_focused()
+
+    def _try_connect(self):
+        if self._sock.state() != QLocalSocket.UnconnectedState:
+            return
+        sock_dir = os.path.dirname(self._sock_path)
+        if os.path.isdir(sock_dir) and sock_dir not in self._watcher.directories():
+            self._watcher.addPath(sock_dir)
+        if os.path.exists(self._sock_path):
+            self._sock.connectToServer(self._sock_path)
+        elif not self._retry.isActive():
+            self._retry.start()
+
+    def _on_connected(self):
+        self._retry.stop()
+        self._rx = b""
+
+    def _on_disconnected(self):
+        self._rx = b""
+        if self._shown:
+            self._shown = False
+            self._hovered = False
+            self._tilt_x = self._tilt_y = 0.0
+            self.tiltChanged.emit()
+            self.shownChanged.emit()
+        if not self._retry.isActive():
+            self._retry.start()
+
+    def _on_error(self, _err):
+        if not self._retry.isActive():
+            self._retry.start()
+
+    def _send(self, line):
+        if self._sock.state() == QLocalSocket.ConnectedState:
+            self._sock.write((line + "\n").encode("ascii"))
+            self._sock.flush()
+
+    def _on_ready_read(self):
+        self._rx += bytes(self._sock.readAll())
+        while b"\n" in self._rx:
+            raw, self._rx = self._rx.split(b"\n", 1)
+            self.handle_message(raw.decode("ascii", errors="ignore").strip())
+
+    def handle_message(self, line):
+        parts = line.split()
+        if not parts:
+            return
+        cmd = parts[0]
+        if cmd == "open":
+            need_model = (self._layer != 0 or self._shift != 0)
+            was_shown = self._shown
+            self._layer = 0
+            self._shift = 0
+            self._row = 1
+            self._col = 4
+            self._tilt_x = self._tilt_y = 0.0
+            self._hovered = False
+            self._shown = True
+            if need_model:
+                self.modelChanged.emit()
+            self.tiltChanged.emit()
+            self.focusChanged.emit()
+            if not was_shown:
+                self.shownChanged.emit()
+        elif cmd == "close":
+            was_shown = self._shown
+            self._shown = False
+            self._hovered = False
+            self._tilt_x = self._tilt_y = 0.0
+            self.tiltChanged.emit()
+            if was_shown:
+                self.shownChanged.emit()
+        elif cmd == "move" and len(parts) in (2, 3) and self._shown:
+            bias = 0.0
+            if len(parts) == 3:
+                try:
+                    bias = max(-1.0, min(1.0, float(parts[2])))
+                except ValueError:
+                    bias = 0.0
+            self._move(parts[1], bias)
+        elif cmd == "tilt" and len(parts) == 3 and self._shown:
+            try:
+                self._tilt_x = max(-1.0, min(1.0, float(parts[1])))
+                self._tilt_y = max(-1.0, min(1.0, float(parts[2])))
+                self.tiltChanged.emit()
+            except ValueError:
+                pass
+        elif cmd == "click" and self._shown:
+            self._activate_focused()
+        elif cmd == "back" and self._shown:
+            self._flash("special:bksp")
+            self._send("key %d" % KEY_BACKSPACE)
+        elif cmd == "space" and self._shown:
+            self._flash("special:space")
+            self._send("key %d" % KEY_SPACE)
+        elif cmd == "extclick" and self._shown:
+            self._ext_timer.start(30)
+
+    def _check_ext_dismiss(self):
+        if not self._shown:
+            return
+        if self._hovered or (time.monotonic() - self._last_inside_click) < 0.12:
+            return
+        self._shown = False
+        self._tilt_x = self._tilt_y = 0.0
+        self._send("close")
+        self.tiltChanged.emit()
+        self.shownChanged.emit()
+
+    def _move(self, direction, bias=0.0):
+        rows = LAYERS[self._layer]
+        if direction in ("left", "right"):
+            n = len(rows[self._row])
+            self._col = (self._col + (1 if direction == "right" else -1)) % n
+        elif direction in ("up", "down"):
+            cur_cx = rows[self._row][self._col]["cx"]
+            aim_x = cur_cx + bias * 0.75
+            self._row = (self._row + (-1 if direction == "up" else 1)) % len(rows)
+            target = rows[self._row]
+            self._col = min(range(len(target)), key=lambda i: _key_dist(target[i], aim_x))
+        else:
+            return
+        self.focusChanged.emit()
+
+    def _activate_focused(self):
+        k = LAYERS[self._layer][self._row][self._col]
+        self._pressed = True
+        self.pulseChanged.emit()
+        self._press_timer.start(95)
+
+        action = k["action"]
+        if action == "close":
+            self._send("close")
+            self._shown = False
+            self._hovered = False
+            self.shownChanged.emit()
+        elif action == "shift":
+            self._shift = (self._shift + 1) % 3
+            self.modelChanged.emit()
+        elif action.startswith("layer:"):
+            cur_cx = k["cx"]
+            self._layer = int(action.split(":", 1)[1])
+            target = LAYERS[self._layer][self._row]
+            self._col = min(range(len(target)), key=lambda i: _key_dist(target[i], cur_cx))
+            self.modelChanged.emit()
+            self.focusChanged.emit()
+        elif action.startswith("special:"):
+            code = SPECIAL_KEYS[action.split(":", 1)[1]]
+            self._send("key %d" % code)
+        elif action.startswith("char:"):
+            ch = action[5:]
+            code, shifted = CHAR_MAP[ch]
+            if self._layer == 0 and self._shift > 0 and ch.isalpha():
+                shifted = 1
+                if self._shift == 1:
+                    self._shift = 0
+                    self.modelChanged.emit()
+            if shifted:
+                self._send("key %d %d" % (KEY_LEFTSHIFT, code))
+            else:
+                self._send("key %d" % code)
+
+    def _flash(self, action):
+        self._flash_action = action
+        self.pulseChanged.emit()
+        self._flash_timer.start(120)
+
+    def _clear_press(self):
+        self._pressed = False
+        self.pulseChanged.emit()
+
+    def _clear_flash(self):
+        self._flash_action = ""
+        self.pulseChanged.emit()
+
+
+QML = r"""
+import QtQuick
+import QtQuick.Window
+import org.kde.layershell 1.0 as LayerShell
+
+Window {
+    id: win
+    width: 860
+    height: 344
+    visible: false
+    color: "transparent"
+    flags: Qt.FramelessWindowHint
+
+    LayerShell.Window.layer: LayerShell.Window.LayerOverlay
+    LayerShell.Window.anchors: LayerShell.Window.AnchorBottom
+    LayerShell.Window.keyboardInteractivity: LayerShell.Window.KeyboardInteractivityNone
+    LayerShell.Window.activateOnShow: false
+    LayerShell.Window.wantsToBeOnActiveScreen: true
+    LayerShell.Window.exclusionZone: -1
+    LayerShell.Window.margins.bottom: 14
+    LayerShell.Window.scope: "appleremote-osk"
+
+    Connections {
+        target: bridge
+        function onShownChanged() {
+            if (bridge.shown) {
+                hideAnim.stop()
+                if (!win.visible) {
+                    deck.opacity = 0.0
+                    deck.y = 46
+                    deck.scale = 0.95
+                    win.visible = true
+                }
+                showAnim.restart()
+            } else if (win.visible) {
+                showAnim.stop()
+                hideAnim.restart()
+            }
+        }
+    }
+
+    ParallelAnimation {
+        id: showAnim
+        NumberAnimation { target: deck; property: "opacity"; to: 1.0; duration: 190; easing.type: Easing.OutCubic }
+        NumberAnimation { target: deck; property: "y"; to: 12; duration: 210; easing.type: Easing.OutCubic }
+        NumberAnimation { target: deck; property: "scale"; to: 1.0; duration: 210; easing.type: Easing.OutCubic }
+    }
+
+    SequentialAnimation {
+        id: hideAnim
+        ParallelAnimation {
+            NumberAnimation { target: deck; property: "opacity"; to: 0.0; duration: 150; easing.type: Easing.InCubic }
+            NumberAnimation { target: deck; property: "y"; to: 46; duration: 165; easing.type: Easing.InCubic }
+            NumberAnimation { target: deck; property: "scale"; to: 0.95; duration: 165; easing.type: Easing.InCubic }
+        }
+        ScriptAction {
+            script: {
+                if (!bridge.shown) {
+                    win.visible = false
+                    bridge.setHovered(false)
+                }
+            }
+        }
+    }
+
+    Rectangle {
+        id: deck
+        x: 8
+        y: 46
+        width: win.width - 16
+        height: 292
+        radius: 26
+        opacity: 0.0
+        scale: 0.95
+        transformOrigin: Item.Bottom
+        color: "#EB14151A"
+        border.color: "#28FFFFFF"
+        border.width: 1
+
+        HoverHandler {
+            onHoveredChanged: bridge.setHovered(hovered)
+        }
+
+        MouseArea {
+            anchors.fill: parent
+            onPressed: bridge.mouseClickDeck()
+        }
+
+        // Subtle top specular highlight
+        Rectangle {
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.margins: 1
+            height: 44
+            radius: 25
+            gradient: Gradient {
+                GradientStop { position: 0.0; color: "#14FFFFFF" }
+                GradientStop { position: 1.0; color: "#00FFFFFF" }
+            }
+        }
+
+        Item {
+            id: grid
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.bottom: hint.top
+            anchors.leftMargin: 18
+            anchors.rightMargin: 18
+            anchors.topMargin: 18
+            anchors.bottomMargin: 8
+
+            readonly property real unitW: width / 10.0
+            readonly property real rowH: height / 4.0
+            readonly property real gap: 7
+
+            Repeater {
+                model: bridge.keysModel
+                delegate: Rectangle {
+                    id: tile
+                    readonly property bool focused: (modelData.row === bridge.focusRow && modelData.col === bridge.focusCol)
+                    readonly property bool flashing: (bridge.flashAction !== "" && bridge.flashAction === modelData.action)
+
+                    x: modelData.x * grid.unitW + grid.gap * 0.5
+                    y: modelData.row * grid.rowH + grid.gap * 0.5
+                    width: modelData.w * grid.unitW - grid.gap
+                    height: grid.rowH - grid.gap
+                    radius: 12
+                    z: focused ? 20 : 1
+
+                    color: focused
+                        ? "#F5F5F7"
+                        : flashing
+                            ? "#55FFFFFF"
+                            : modelData.active
+                                ? "#CC3478F6"
+                                : modelData.kind === "done"
+                                    ? "#283478F6"
+                                    : modelData.kind === "char"
+                                        ? "#20FFFFFF"
+                                        : "#13FFFFFF"
+
+                    border.width: focused ? 0 : 1
+                    border.color: modelData.active ? "#8866A3FF" : "#18FFFFFF"
+
+                    scale: focused ? (bridge.pressed ? 0.94 : 1.09) : (flashing ? 0.96 : 1.0)
+
+                    transform: Translate {
+                        x: tile.focused ? bridge.tiltX * 5.0 : 0
+                        y: tile.focused ? -bridge.tiltY * 4.0 : 0
+                        Behavior on x { NumberAnimation { duration: 45; easing.type: Easing.OutQuad } }
+                        Behavior on y { NumberAnimation { duration: 45; easing.type: Easing.OutQuad } }
+                    }
+
+                    Behavior on scale { NumberAnimation { duration: 85; easing.type: Easing.OutCubic } }
+                    Behavior on color { ColorAnimation { duration: 75 } }
+
+                    MouseArea {
+                        anchors.fill: parent
+                        onPressed: bridge.mouseClickKey(modelData.row, modelData.col)
+                    }
+
+                    Text {
+                        anchors.centerIn: parent
+                        text: modelData.label
+                        color: tile.focused ? "#101115" : "#F2F3F7"
+                        font.pixelSize: modelData.label.length === 1 ? 21 : 15
+                        font.weight: tile.focused ? Font.DemiBold : Font.Medium
+                        font.family: "sans-serif"
+                    }
+                }
+            }
+        }
+
+        Text {
+            id: hint
+            anchors.bottom: parent.bottom
+            anchors.bottomMargin: 10
+            anchors.horizontalCenter: parent.horizontalCenter
+            text: "Slide: Navigate   ·   Click: Type   ·   Menu: ⌫   ·   ▶⏸: Space   ·   TV: Close"
+            color: "#76FFFFFF"
+            font.pixelSize: 11
+            font.family: "sans-serif"
+        }
+    }
+}
+"""
+
+
+def main():
+    sock_path = "/run/appleremote/osk.sock"
+    args = sys.argv[1:]
+    if len(args) == 2 and args[0] == "--sock":
+        sock_path = args[1]
+    elif len(args) == 1 and args[0].startswith("--sock="):
+        sock_path = args[0].split("=", 1)[1]
+    elif args:
+        sys.exit("usage: appleremote-osk [--sock PATH]")
+
+    app = QGuiApplication(sys.argv[:1])
+    app.setQuitOnLastWindowClosed(False)
+
+    # Zero-polling wakeup on SIGTERM/SIGINT inside the Qt event loop
+    rsock, wsock = socket.socketpair()
+    rsock.setblocking(False)
+    wsock.setblocking(False)
+    signal.set_wakeup_fd(wsock.fileno(), warn_on_full_buffer=False)
+    signal.signal(signal.SIGTERM, lambda *_: None)
+    signal.signal(signal.SIGINT, lambda *_: None)
+    sig_notifier = QSocketNotifier(rsock.fileno(), QSocketNotifier.Read)
+    sig_notifier.activated.connect(app.quit)
+
+    bridge = OskBridge(sock_path)
+    engine = QQmlApplicationEngine()
+    engine.rootContext().setContextProperty("bridge", bridge)
+    engine.loadData(QML.encode("utf-8"))
+    if not engine.rootObjects():
+        sys.exit("appleremote-osk: failed to load QML overlay")
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,52 @@
+MagicRemotePad
+Copyright (c) 2026 Forbesii Du (MagicRemotePad contributors)
+
+MagicRemotePad is licensed under the GNU General Public License, Version 3
+(see the LICENSE file for the full verbatim license text).
+
+================================================================================
+Additional Permission under GNU GPLv3 Section 7 (Upstream MIT Grant)
+================================================================================
+
+As an additional permission under Section 7 of the GNU General Public License,
+version 3, the copyright holder(s) of MagicRemotePad hereby grant all current
+and future contributors and maintainers of the upstream open-appleremote
+project (https://github.com/a-funk/open-appleremote) and any forks of
+open-appleremote permission to copy, modify, merge, publish, distribute,
+sublicense, and otherwise use any portions of MagicRemotePad's original code
+under the terms of the MIT License (reproduced below) for incorporation into
+open-appleremote or any fork thereof. Any portions so incorporated may be
+used and redistributed under the MIT License.
+
+================================================================================
+Upstream Attribution & Third-Party License (open-appleremote)
+================================================================================
+
+MagicRemotePad is a derived work based on open-appleremote
+(https://github.com/a-funk/open-appleremote), specifically its gen-1 Apple
+Siri Remote (A1513/A1962) Bluetooth LE HID unlock sequence, 0xFC report/touch/
+button decoding, and gesture concepts.
+
+The original open-appleremote project is licensed under the MIT License:
+
+MIT License
+
+Copyright (c) 2026 open-appleremote contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

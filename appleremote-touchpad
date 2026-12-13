@@ -1,0 +1,760 @@
+#!/usr/bin/python3 -ISB
+# MagicRemotePad - Copyright (c) 2026 Forbesii Du (MagicRemotePad contributors)
+# Derived from open-appleremote (Copyright (c) 2026 open-appleremote contributors, MIT License).
+# Licensed under GNU GPLv3 with an Additional Permission under Section 7 for open-appleremote and its forks (see LICENSE and NOTICE).
+"""Standalone Linux MT-B precision touchpad, buttons, and Apple TV OSK bridge for gen-1 Siri Remote."""
+import fcntl
+import glob
+import math
+import os
+import select
+import signal
+import socket
+import stat
+import struct
+import sys
+import time
+
+UNLOCK = b"\xf0\xaf"
+HIDIOCSFEATURE_2 = 0xC0024806  # _IOWR('H', 0x06, 2)
+SO_PEERCRED = 17
+
+X_MIN, X_MAX = -1850, -150
+Y_MIN, Y_MAX = -1100, 600
+WIDTH, HEIGHT = X_MAX - X_MIN, Y_MAX - Y_MIN
+BASE_RES = 35  # units/mm (~48.5 mm virtual pad)
+
+EVENT = "llHHi"
+EV_SYN, EV_KEY, EV_REL, EV_ABS = 0, 1, 2, 3
+UI_DEV_CREATE = 0x5501
+UI_DEV_SETUP = 0x405C5503
+UI_ABS_SETUP = 0x401C5504
+UI_SET_EVBIT = 0x40045564
+UI_SET_KEYBIT = 0x40045565
+UI_SET_RELBIT = 0x40045566
+UI_SET_ABSBIT = 0x40045567
+UI_SET_PROPBIT = 0x4004556E
+INPUT_PROP_POINTER, INPUT_PROP_BUTTONPAD = 0x00, 0x02
+
+REL_X, REL_Y = 0x00, 0x01
+ABS_X, ABS_Y = 0x00, 0x01
+ABS_MT_SLOT, ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_TRACKING_ID = 0x2F, 0x35, 0x36, 0x39
+BTN_LEFT, BTN_RIGHT, BTN_MIDDLE = 0x110, 0x111, 0x112
+BTN_TOOL_FINGER, BTN_TOUCH, BTN_TOOL_DOUBLETAP = 0x145, 0x14A, 0x14D
+KEY_LEFTSHIFT = 42
+KEY_VOLUMEDOWN, KEY_VOLUMEUP, KEY_PLAYPAUSE = 114, 115, 164
+
+# Allowlisted evdev keycodes accepted from the authenticated OSK overlay client
+OSK_KEYS = frozenset((
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
+    30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 43,
+    44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 57,
+    103, 105, 106, 108, 111,
+))
+
+TV_BIT, VOLUP_BIT, VOLDOWN_BIT, PLAY_BIT, MENU_BIT, CLICK_BIT = 0x01, 0x02, 0x04, 0x08, 0x20, 0x80
+
+
+def s12(v):
+    return v - 4096 if v >= 2048 else v
+
+
+def emit(fd, *events):
+    os.write(fd, b"".join(struct.pack(EVENT, 0, 0, kind, code, val)
+                          for kind, code, val in (*events, (EV_SYN, 0, 0))))
+
+
+def create_touchpad(res):
+    fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+    try:
+        fcntl.ioctl(fd, UI_SET_EVBIT, EV_KEY)
+        for code in (BTN_LEFT, BTN_TOUCH, BTN_TOOL_FINGER, BTN_TOOL_DOUBLETAP):
+            fcntl.ioctl(fd, UI_SET_KEYBIT, code)
+        fcntl.ioctl(fd, UI_SET_EVBIT, EV_ABS)
+        for axis, mn, mx, r in (
+            (ABS_X, 0, WIDTH, res),
+            (ABS_Y, 0, HEIGHT, res),
+            (ABS_MT_SLOT, 0, 1, 0),
+            (ABS_MT_POSITION_X, 0, WIDTH, res),
+            (ABS_MT_POSITION_Y, 0, HEIGHT, res),
+            (ABS_MT_TRACKING_ID, 0, 65535, 0),
+        ):
+            fcntl.ioctl(fd, UI_SET_ABSBIT, axis)
+            fcntl.ioctl(fd, UI_ABS_SETUP, struct.pack("Hxxiiiiii", axis, 0, mn, mx, 0, 0, r))
+        fcntl.ioctl(fd, UI_SET_PROPBIT, INPUT_PROP_POINTER)
+        fcntl.ioctl(fd, UI_SET_PROPBIT, INPUT_PROP_BUTTONPAD)
+        fcntl.ioctl(fd, UI_DEV_SETUP, struct.pack("HHHH80sI", 0x05, 0, 0, 1, b"open-appleremote-touchpad", 0))
+        fcntl.ioctl(fd, UI_DEV_CREATE)
+        return fd
+    except OSError:
+        os.close(fd)
+        raise
+
+
+def create_buttons():
+    """Companion mouse buttons device (BTN_RIGHT, BTN_MIDDLE); completely silent during OSK mode."""
+    fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+    try:
+        fcntl.ioctl(fd, UI_SET_EVBIT, EV_KEY)
+        for code in (BTN_LEFT, BTN_RIGHT, BTN_MIDDLE):
+            fcntl.ioctl(fd, UI_SET_KEYBIT, code)
+        fcntl.ioctl(fd, UI_SET_EVBIT, EV_REL)
+        fcntl.ioctl(fd, UI_SET_RELBIT, REL_X)
+        fcntl.ioctl(fd, UI_SET_RELBIT, REL_Y)
+        fcntl.ioctl(fd, UI_DEV_SETUP, struct.pack("HHHH80sI", 0x05, 0, 0, 1, b"open-appleremote-buttons", 0))
+        fcntl.ioctl(fd, UI_DEV_CREATE)
+        return fd
+    except OSError:
+        os.close(fd)
+        raise
+
+
+def create_keyboard(with_osk_keys=False):
+    """Pure keyboard/media device (no pointer axes or mouse buttons, so mousedev never binds to it)."""
+    fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+    try:
+        codes = {KEY_VOLUMEDOWN, KEY_VOLUMEUP, KEY_PLAYPAUSE}
+        if with_osk_keys:
+            codes |= OSK_KEYS | {KEY_LEFTSHIFT}
+        fcntl.ioctl(fd, UI_SET_EVBIT, EV_KEY)
+        for code in sorted(codes):
+            fcntl.ioctl(fd, UI_SET_KEYBIT, code)
+        fcntl.ioctl(fd, UI_DEV_SETUP, struct.pack("HHHH80sI", 0x05, 0, 0, 1, b"open-appleremote-kbd", 0))
+        fcntl.ioctl(fd, UI_DEV_CREATE)
+        return fd
+    except OSError:
+        os.close(fd)
+        raise
+
+
+def unlock(hid_fd):
+    for attempt in range(3):
+        try:
+            fcntl.ioctl(hid_fd, HIDIOCSFEATURE_2, UNLOCK)
+            return
+        except OSError:
+            if attempt == 2:
+                raise
+            time.sleep(0.1)
+
+
+def listen_osk(path):
+    try:
+        if stat.S_ISSOCK(os.lstat(path).st_mode):
+            os.unlink(path)
+    except FileNotFoundError:
+        pass
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        srv.bind(path)
+        os.chmod(path, 0o666)
+        srv.listen(2)
+        srv.setblocking(False)
+        return srv
+    except OSError:
+        srv.close()
+        raise
+
+
+def open_ext_mice():
+    """Open only external /dev/input/mouseN devices (strictly excluding our own open-appleremote-* devices)."""
+    out = {}
+    for sys_path in sorted(glob.glob("/sys/class/input/mouse*")):
+        node = os.path.basename(sys_path)
+        try:
+            with open(sys_path + "/device/name") as f:
+                name = f.read().strip()
+        except OSError:
+            continue
+        if name.startswith("open-appleremote-"):
+            continue
+        try:
+            fd = os.open("/dev/input/" + node, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            continue
+        # Drain any stale buffered packets before monitoring
+        try:
+            while os.read(fd, 300):
+                pass
+        except OSError:
+            pass
+        out[fd] = [0, b""]  # [prev_btns, rx_buf]
+    return out
+
+
+class GridNav:
+    """Crisp 133 Hz Apple TV-style touchpad navigator for the on-screen keyboard grid."""
+    STEP = 340          # travel per focus step (~5 keys across the surface)
+    LOCK = 90           # travel before locking major axis
+    LOCK_RATIO = 1.15   # allows natural diagonal leans (e.g. w -> a vs w -> s)
+    TURN = 300          # perpendicular travel to switch locked axis mid-slide
+    BACK = 1.25         # reverse-direction hysteresis multiplier
+    PACE = 0.085        # s minimum between slide steps
+    SHORT_SWIPE = 150   # quick single-step swipe threshold on lift when 0 slide steps fired
+    FLICK_V = 3800      # units/s release velocity for coasting
+    FLICK_MIN = 220     # minimum travel for flick coasting
+    COAST_MAX = 3
+    COAST_FIRST, FRICTION = 0.085, 1.35
+    TILT_HZ, TILT_EPS, TILT_DEAD = 30, 0.04, 0.06
+
+    def __init__(self, send):
+        self.send = send
+        self.reset()
+
+    def reset(self):
+        self.down = False
+        self.n = 0
+        self.start = self.anchor = self.axis = self.last = None
+        self.steps = 0
+        self.next_at = 0.0
+        self.hist = []
+        self.coast = []
+        self.tilt = (0.0, 0.0)
+        self.tilt_at = 0.0
+        self.clicked = False
+
+    def on_click(self):
+        self.coast.clear()
+        self.clicked = True
+
+    @staticmethod
+    def _bias(dx, dy):
+        return max(-1.0, min(1.0, dx / max(1.0, abs(dy))))
+
+    def _emit_move(self, direction, bias=0.0):
+        if direction in ("up", "down"):
+            self.send("move %s %.3f" % (direction, bias))
+        else:
+            self.send("move " + direction)
+
+    def frame(self, now, x, y, state):
+        if 3 <= state <= 6:
+            if not self.down:
+                self.coast.clear()
+                self.down, self.n = True, 0
+                self.start = self.anchor = self.axis = self.last = None
+                self.steps, self.next_at, self.hist, self.clicked = 0, 0.0, [], False
+            if state in (5, 6):
+                return
+            self.n += 1
+            if self.n <= 1:  # drop 1 landing frame (7.5 ms)
+                return
+            self.hist = [h for h in self.hist if now - h[0] <= 0.065] + [(now, x, y)]
+            if self.anchor is None:
+                self.start = (x, y)
+                self.anchor = [x, y]
+                return
+            ax, ay = self.anchor
+            dx, dy = x - ax, y - ay
+            if self.axis is None and max(abs(dx), abs(dy)) >= self.LOCK:
+                if abs(dx) >= self.LOCK_RATIO * abs(dy):
+                    self.axis = "x"
+                elif abs(dy) >= self.LOCK_RATIO * abs(dx):
+                    self.axis = "y"
+                else:
+                    self.axis = "y" if abs(dy) >= abs(dx) else "x"
+            elif self.axis == "x" and abs(dy) >= self.TURN:
+                self.axis, self.anchor[0], self.last = "y", x, None
+            elif self.axis == "y" and abs(dx) >= self.TURN:
+                self.axis, self.anchor[1], self.last = "x", y, None
+
+            ax, ay = self.anchor
+            dx, dy = x - ax, y - ay
+            d = dx if self.axis == "x" else dy if self.axis == "y" else 0.0
+            if self.axis:
+                direction = ("right" if d > 0 else "left") if self.axis == "x" else ("up" if d > 0 else "down")
+                need = self.STEP * (self.BACK if self.last and direction != self.last else 1.0)
+                if abs(d) >= need and now >= self.next_at:
+                    bias = self._bias(dx, dy) if self.axis == "y" else 0.0
+                    self._emit_move(direction, bias)
+                    self.steps += 1
+                    self.last, self.next_at = direction, now + self.PACE
+                    i = 0 if self.axis == "x" else 1
+                    self.anchor[i] = (x if self.axis == "x" else y) - math.copysign(min(abs(d) - self.STEP, self.STEP * 0.4), d)
+                    if self.axis == "x":
+                        self.anchor[1] = y
+                    else:
+                        self.anchor[0] = x
+            self._tilt(now, x - self.anchor[0], y - self.anchor[1])
+        elif self.down:
+            self._release(now)
+
+    def _tilt(self, now, dx, dy, force=False):
+        tx = max(-1.0, min(1.0, dx / (self.STEP * 0.85)))
+        ty = max(-1.0, min(1.0, dy / (self.STEP * 0.85)))
+        tx = 0.0 if abs(tx) < self.TILT_DEAD else round(tx, 3)
+        ty = 0.0 if abs(ty) < self.TILT_DEAD else round(ty, 3)
+        if force or (abs(tx - self.tilt[0]) + abs(ty - self.tilt[1]) >= self.TILT_EPS and now - self.tilt_at >= 1.0 / self.TILT_HZ):
+            self.tilt, self.tilt_at = (tx, ty), now
+            self.send("tilt %.3f %.3f" % (tx, ty))
+
+    def _release(self, now):
+        self.down = False
+        if self.tilt != (0.0, 0.0):
+            self._tilt(now, 0.0, 0.0, force=True)
+        if self.clicked or not self.hist or self.start is None:
+            return
+        h = self.hist
+        total_dx = h[-1][1] - self.start[0]
+        total_dy = h[-1][2] - self.start[1]
+        if self.steps == 0 and max(abs(total_dx), abs(total_dy)) >= self.SHORT_SWIPE:
+            if abs(total_dx) >= self.LOCK_RATIO * abs(total_dy):
+                self._emit_move("right" if total_dx > 0 else "left")
+            else:
+                self._emit_move("up" if total_dy > 0 else "down", self._bias(total_dx, total_dy))
+            return
+        if self.axis and len(h) >= 3 and h[-1][0] > h[0][0]:
+            idx = 1 if self.axis == "x" else 2
+            v = (h[-1][idx] - h[0][idx]) / (h[-1][0] - h[0][0])
+            travel = abs(h[-1][idx] - self.anchor[idx - 1]) + self.steps * self.STEP
+            if abs(v) >= self.FLICK_V and travel >= self.FLICK_MIN:
+                direction = ("right" if v > 0 else "left") if self.axis == "x" else ("up" if v > 0 else "down")
+                if not (self.last and direction != self.last):
+                    bias = self._bias(h[-1][1] - h[0][1], h[-1][2] - h[0][2]) if self.axis == "y" else 0.0
+                    n = min(self.COAST_MAX if self.steps < 3 else 2, 1 + int((abs(v) - self.FLICK_V) / 2800))
+                    due, gap = now + self.COAST_FIRST, self.COAST_FIRST
+                    for _ in range(n):
+                        self.coast.append((due, direction, bias))
+                        gap *= self.FRICTION
+                        due += gap
+
+    def next_timeout(self, now):
+        return max(0.0, self.coast[0][0] - now) if self.coast else None
+
+    def tick(self, now):
+        while self.coast and self.coast[0][0] <= now:
+            _, direction, bias = self.coast.pop(0)
+            self._emit_move(direction, bias)
+
+
+def run(dev_path, speed=1.0, osk_sock=None, allow_uid=None):
+    res = max(5, round(BASE_RES / speed))
+    hid_fd = os.open(dev_path, os.O_RDWR)
+    pad_fd = btn_fd = kbd_fd = srv = client = None
+    ext_mice = {}
+    try:
+        unlock(hid_fd)
+        pad_fd = create_touchpad(res)
+        btn_fd = create_buttons()
+        kbd_fd = create_keyboard(with_osk_keys=bool(osk_sock))
+        if osk_sock:
+            srv = listen_osk(osk_sock)
+
+        mask = 0
+        slots = [None, None]
+        active_slot = 0
+        next_tid = 1
+        btn_touch = tool_finger = tool_double = 0
+        last_xy = None
+        osk_mode = False
+        osk_opened_at = 0.0
+        wait_touch_clear = False
+        mid_held = False
+        right_held = False
+        left_held = False
+        rx_buf = b""
+
+        def close_ext_mice():
+            for fd in list(ext_mice):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            ext_mice.clear()
+
+        def release_pointer():
+            nonlocal active_slot, btn_touch, tool_finger, tool_double, last_xy, left_held, right_held, mid_held
+            evs = []
+            for s in (0, 1):
+                if slots[s] is not None:
+                    if active_slot != s:
+                        evs.append((EV_ABS, ABS_MT_SLOT, s))
+                        active_slot = s
+                    evs.append((EV_ABS, ABS_MT_TRACKING_ID, -1))
+                    slots[s] = None
+            if btn_touch:
+                evs.append((EV_KEY, BTN_TOUCH, 0))
+                btn_touch = 0
+            if tool_finger:
+                evs.append((EV_KEY, BTN_TOOL_FINGER, 0))
+                tool_finger = 0
+            if tool_double:
+                evs.append((EV_KEY, BTN_TOOL_DOUBLETAP, 0))
+                tool_double = 0
+            if left_held:
+                evs.append((EV_KEY, BTN_LEFT, 0))
+                left_held = False
+            last_xy = None
+            if evs:
+                emit(pad_fd, *evs)
+            bevs = []
+            if right_held:
+                bevs.append((EV_KEY, BTN_RIGHT, 0))
+                right_held = False
+            if mid_held:
+                bevs.append((EV_KEY, BTN_MIDDLE, 0))
+                mid_held = False
+            if bevs:
+                emit(btn_fd, *bevs)
+
+        def drop_client():
+            nonlocal client, rx_buf, osk_mode, wait_touch_clear
+            if client is not None:
+                try:
+                    client.close()
+                except OSError:
+                    pass
+                client = None
+            rx_buf = b""
+            if osk_mode:
+                osk_mode = False
+                wait_touch_clear = nav.down or bool(mask & CLICK_BIT)
+                close_ext_mice()
+                nav.reset()
+
+        def send_osk(line):
+            if client is None:
+                return
+            try:
+                client.sendall((line + "\n").encode())
+            except OSError:
+                drop_client()
+
+        def set_osk_mode(on):
+            nonlocal osk_mode, osk_opened_at, wait_touch_clear
+            if on == osk_mode:
+                return
+            osk_mode = on
+            if on:
+                nav.reset()
+                release_pointer()
+                close_ext_mice()
+                ext_mice.update(open_ext_mice())
+                osk_opened_at = time.monotonic()
+                send_osk("open")
+            else:
+                wait_touch_clear = nav.down or bool(mask & CLICK_BIT)
+                nav.reset()
+                close_ext_mice()
+                send_osk("close")
+
+        def handle_osk_cmd(line):
+            parts = line.strip().split()
+            if not parts:
+                return
+            if parts[0] == "close":
+                set_osk_mode(False)
+            elif parts[0] == "key" and osk_mode:
+                try:
+                    if len(parts) == 2:
+                        code = int(parts[1])
+                        if code in OSK_KEYS:
+                            emit(kbd_fd, (EV_KEY, code, 1))
+                            emit(kbd_fd, (EV_KEY, code, 0))
+                    elif len(parts) == 3:
+                        mod, code = int(parts[1]), int(parts[2])
+                        if mod == KEY_LEFTSHIFT and code in OSK_KEYS:
+                            emit(kbd_fd, (EV_KEY, KEY_LEFTSHIFT, 1))
+                            emit(kbd_fd, (EV_KEY, code, 1))
+                            emit(kbd_fd, (EV_KEY, code, 0))
+                            emit(kbd_fd, (EV_KEY, KEY_LEFTSHIFT, 0))
+                except ValueError:
+                    pass
+
+        nav = GridNav(send_osk)
+
+        try:
+            while True:
+                rlist = [hid_fd]
+                if srv is not None:
+                    rlist.append(srv)
+                if client is not None:
+                    rlist.append(client)
+                if ext_mice:
+                    rlist.extend(ext_mice)
+                now = time.monotonic()
+                timeout = nav.next_timeout(now) if osk_mode else None
+                ready, _, _ = select.select(rlist, [], [], timeout)
+                now = time.monotonic()
+
+                if osk_mode:
+                    nav.tick(now)
+
+                clicked_ext = False
+                for mfd in list(ext_mice):
+                    if mfd not in ready:
+                        continue
+                    try:
+                        chunk = os.read(mfd, 300)
+                    except OSError:
+                        chunk = b""
+                    if not chunk:
+                        try:
+                            os.close(mfd)
+                        except OSError:
+                            pass
+                        ext_mice.pop(mfd, None)
+                        continue
+                    st = ext_mice[mfd]
+                    buf = st[1] + chunk
+                    prev_btns = st[0]
+                    while len(buf) >= 3:
+                        if not (buf[0] & 0x08):
+                            buf = buf[1:]
+                            continue
+                        btns = buf[0] & 0x07
+                        buf = buf[3:]
+                        if (btns & ~prev_btns) and (now - osk_opened_at) >= 0.1:
+                            clicked_ext = True
+                        prev_btns = btns
+                    st[0], st[1] = prev_btns, buf
+                if clicked_ext and osk_mode:
+                    send_osk("extclick")
+
+                if srv in ready:
+                    try:
+                        conn, _ = srv.accept()
+                        _, uid, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, SO_PEERCRED, 12))
+                        if allow_uid is not None and uid != allow_uid:
+                            conn.close()
+                        else:
+                            drop_client()
+                            conn.setblocking(False)
+                            client = conn
+                    except OSError:
+                        pass
+
+                if client is not None and client in ready:
+                    try:
+                        chunk = client.recv(1024)
+                    except OSError:
+                        chunk = b""
+                    if not chunk:
+                        drop_client()
+                    else:
+                        rx_buf += chunk
+                        if len(rx_buf) > 4096:
+                            drop_client()
+                        else:
+                            while b"\n" in rx_buf:
+                                raw_line, rx_buf = rx_buf.split(b"\n", 1)
+                                handle_osk_cmd(raw_line.decode("ascii", errors="ignore"))
+
+                if hid_fd not in ready:
+                    continue
+
+                r = os.read(hid_fd, 1024)
+                if not r:
+                    break
+                if len(r) < 3 or r[0] != 0xFC:
+                    continue
+
+                new_mask = r[2]
+                if new_mask != mask:
+                    changed = new_mask ^ mask
+                    mask = new_mask
+                    if changed & TV_BIT:
+                        if mask & TV_BIT:
+                            if client is not None:
+                                set_osk_mode(not osk_mode)
+                            else:
+                                mid_held = True
+                                emit(btn_fd, (EV_KEY, BTN_MIDDLE, 1))
+                        elif mid_held:
+                            mid_held = False
+                            emit(btn_fd, (EV_KEY, BTN_MIDDLE, 0))
+
+                    vol_evs = []
+                    if changed & VOLUP_BIT:
+                        vol_evs.append((EV_KEY, KEY_VOLUMEUP, 1 if (mask & VOLUP_BIT) else 0))
+                    if changed & VOLDOWN_BIT:
+                        vol_evs.append((EV_KEY, KEY_VOLUMEDOWN, 1 if (mask & VOLDOWN_BIT) else 0))
+                    if vol_evs:
+                        emit(kbd_fd, *vol_evs)
+
+                    if osk_mode:
+                        if (changed & CLICK_BIT) and (mask & CLICK_BIT):
+                            nav.on_click()
+                            send_osk("click")
+                        if (changed & MENU_BIT) and (mask & MENU_BIT):
+                            send_osk("back")
+                        if (changed & PLAY_BIT) and (mask & PLAY_BIT):
+                            send_osk("space")
+                    else:
+                        if changed & CLICK_BIT:
+                            if mask & CLICK_BIT:
+                                if not wait_touch_clear:
+                                    left_held = True
+                                    emit(pad_fd, (EV_KEY, BTN_LEFT, 1))
+                            elif left_held:
+                                left_held = False
+                                emit(pad_fd, (EV_KEY, BTN_LEFT, 0))
+                            if not (mask & CLICK_BIT) and r[1] == 0:
+                                wait_touch_clear = False
+                        if changed & MENU_BIT:
+                            if mask & MENU_BIT:
+                                right_held = True
+                                emit(btn_fd, (EV_KEY, BTN_RIGHT, 1))
+                            elif right_held:
+                                right_held = False
+                                emit(btn_fd, (EV_KEY, BTN_RIGHT, 0))
+                        if changed & PLAY_BIT:
+                            emit(kbd_fd, (EV_KEY, KEY_PLAYPAUSE, 1 if (mask & PLAY_BIT) else 0))
+
+                n = r[1]
+                if not (n and len(r) >= 14 and r[3] == 0x32):
+                    continue
+
+                if osk_mode:
+                    o = 7
+                    x = s12(r[o] | (r[o + 1] & 15) << 8)
+                    y = s12(r[o + 1] >> 4 | r[o + 2] << 4)
+                    nav.frame(now, x, y, r[o + 6] & 7)
+                    continue
+
+                count_in = min(n, (len(r) - 7) // 7)
+                if wait_touch_clear:
+                    any_down = any(3 <= (r[7 + 7 * i + 6] & 7) <= 6 for i in range(count_in))
+                    if not any_down and not (mask & CLICK_BIT):
+                        wait_touch_clear = False
+                    continue
+
+                want = {}
+                for i in range(count_in):
+                    o = 7 + 7 * i
+                    b6 = r[o + 6]
+                    state = b6 & 7
+                    if not (3 <= state <= 6):
+                        continue
+                    cid = (b6 >> 3) & 1
+                    slot = (1 - cid) if cid in want else cid
+                    if state in (5, 6):
+                        if slots[slot] is None:
+                            continue
+                        _, ex, ey = slots[slot]
+                    else:
+                        x = s12(r[o] | (r[o + 1] & 15) << 8)
+                        y = s12(r[o + 1] >> 4 | r[o + 2] << 4)
+                        ex = 0 if x < X_MIN else WIDTH if x > X_MAX else x - X_MIN
+                        ey = 0 if y > Y_MAX else HEIGHT if y < Y_MIN else Y_MAX - y
+                    want[slot] = (ex, ey)
+
+                events = []
+                for s in (0, 1):
+                    cur = slots[s]
+                    pos = want.get(s)
+                    if cur is not None and pos is None:
+                        if active_slot != s:
+                            events.append((EV_ABS, ABS_MT_SLOT, s))
+                            active_slot = s
+                        events.append((EV_ABS, ABS_MT_TRACKING_ID, -1))
+                        slots[s] = None
+                    elif cur is None and pos is not None:
+                        ex, ey = pos
+                        tid = next_tid
+                        next_tid = (tid % 65535) + 1
+                        if active_slot != s:
+                            events.append((EV_ABS, ABS_MT_SLOT, s))
+                            active_slot = s
+                        events.append((EV_ABS, ABS_MT_TRACKING_ID, tid))
+                        events.append((EV_ABS, ABS_MT_POSITION_X, ex))
+                        events.append((EV_ABS, ABS_MT_POSITION_Y, ey))
+                        slots[s] = (tid, ex, ey)
+                    elif cur is not None and pos is not None:
+                        tid, ox, oy = cur
+                        ex, ey = pos
+                        if ex != ox or ey != oy:
+                            if active_slot != s:
+                                events.append((EV_ABS, ABS_MT_SLOT, s))
+                                active_slot = s
+                            if ex != ox:
+                                events.append((EV_ABS, ABS_MT_POSITION_X, ex))
+                            if ey != oy:
+                                events.append((EV_ABS, ABS_MT_POSITION_Y, ey))
+                            slots[s] = (tid, ex, ey)
+
+                count = (slots[0] is not None) + (slots[1] is not None)
+                touch, f1, f2 = int(count > 0), int(count == 1), int(count >= 2)
+                if touch != btn_touch:
+                    events.append((EV_KEY, BTN_TOUCH, touch))
+                    btn_touch = touch
+                if f1 != tool_finger:
+                    events.append((EV_KEY, BTN_TOOL_FINGER, f1))
+                    tool_finger = f1
+                if f2 != tool_double:
+                    events.append((EV_KEY, BTN_TOOL_DOUBLETAP, f2))
+                    tool_double = f2
+
+                primary = slots[0] or slots[1]
+                if primary is not None:
+                    px, py = primary[1], primary[2]
+                    if last_xy is None or px != last_xy[0]:
+                        events.append((EV_ABS, ABS_X, px))
+                    if last_xy is None or py != last_xy[1]:
+                        events.append((EV_ABS, ABS_Y, py))
+                    last_xy = (px, py)
+                else:
+                    last_xy = None
+
+                if events:
+                    emit(pad_fd, *events)
+        except (OSError, KeyboardInterrupt):
+            pass
+        finally:
+            if osk_mode:
+                send_osk("close")
+            close_ext_mice()
+            drop_client()
+    finally:
+        if srv is not None:
+            try:
+                srv.close()
+            except OSError:
+                pass
+            if osk_sock:
+                try:
+                    if stat.S_ISSOCK(os.lstat(osk_sock).st_mode):
+                        os.unlink(osk_sock)
+                except OSError:
+                    pass
+        for fd in (pad_fd, btn_fd, kbd_fd, hid_fd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
+def main():
+    args = sys.argv[1:]
+    speed, dev, osk_sock, allow_uid = 1.0, None, None, None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--speed" and i + 1 < len(args):
+            speed = float(args[i + 1]); i += 2
+        elif a.startswith("--speed="):
+            speed = float(a.split("=", 1)[1]); i += 1
+        elif a == "--osk-sock" and i + 1 < len(args):
+            osk_sock = args[i + 1]; i += 2
+        elif a.startswith("--osk-sock="):
+            osk_sock = a.split("=", 1)[1]; i += 1
+        elif a == "--allow-uid" and i + 1 < len(args):
+            allow_uid = int(args[i + 1]); i += 2
+        elif a.startswith("--allow-uid="):
+            allow_uid = int(a.split("=", 1)[1]); i += 1
+        elif dev is None and not a.startswith("-"):
+            dev = a; i += 1
+        else:
+            sys.exit("usage: appleremote-touchpad /dev/hidrawN [--speed FLOAT] [--osk-sock PATH --allow-uid UID]")
+    if not dev or speed <= 0 or (osk_sock and allow_uid is None):
+        sys.exit("usage: appleremote-touchpad /dev/hidrawN [--speed FLOAT] [--osk-sock PATH --allow-uid UID]")
+
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+    run(dev, speed, osk_sock, allow_uid)
+
+
+if __name__ == "__main__":
+    main()

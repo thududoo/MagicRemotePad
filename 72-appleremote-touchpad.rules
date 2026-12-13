@@ -1,0 +1,2 @@
+# Automatically bind the gen-1 Apple Siri Remote (0005:004C:026D) as a native Linux precision touchpad on connect.
+ACTION=="add|change", SUBSYSTEM=="hidraw", KERNELS=="0005:004C:026D.*", TAG+="systemd", ENV{SYSTEMD_WANTS}="appleremote-touchpad@%k.service"
